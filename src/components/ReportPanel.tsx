@@ -42,7 +42,7 @@ export default function ReportPanel({ report }: ReportPanelProps) {
             parts.push(currentText);
             currentText = "";
           }
-          let end = line.indexOf("**", i + 2);
+          const end = line.indexOf("**", i + 2);
           if (end !== -1) {
             parts.push(<strong key={`b-${i}`} className="font-semibold text-zinc-900">{line.substring(i + 2, end)}</strong>);
             i = end + 2;
@@ -55,7 +55,7 @@ export default function ReportPanel({ report }: ReportPanelProps) {
             parts.push(currentText);
             currentText = "";
           }
-          let end = line.indexOf("`", i + 1);
+          const end = line.indexOf("`", i + 1);
           if (end !== -1) {
             parts.push(<code key={`c-${i}`} className="px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-800 font-mono text-[11px] border border-zinc-200">{line.substring(i + 1, end)}</code>);
             i = end + 1;
@@ -69,8 +69,8 @@ export default function ReportPanel({ report }: ReportPanelProps) {
             parts.push(currentText);
             currentText = "";
           }
-          let startSymbol = line.startsWith("$_", i) ? "$_" : "$";
-          let end = line.indexOf("$", i + startSymbol.length);
+          const startSymbol = line.startsWith("$_", i) ? "$_" : "$";
+          const end = line.indexOf("$", i + startSymbol.length);
           if (end !== -1) {
             const mathVal = line.substring(i + startSymbol.length, end);
             parts.push(<span key={`m-${i}`} className="font-serif italic text-zinc-800">{mathVal}</span>);

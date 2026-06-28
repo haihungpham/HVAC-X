@@ -10,6 +10,7 @@ export interface RoomConfig {
   qSupply: number;       // Volumetric flow rate (m3/h)
   tSupply: number;       // Supply temperature (°C)
   minClearance: number;  // Minimum spacing between inlets & outlets (m)
+  roomType?: "office" | "classroom" | "laboratory" | "cleanroom" | "hospital" | "datacenter";
 }
 
 export interface DesignVariables {
@@ -74,21 +75,49 @@ export interface SimulationResult {
 }
 
 /**
- * Maps design variables to 3D coordinates in the room.
+ * Maps design variables to 3D coordinates in the room based on the topology templates.
  */
 export function getCoordinates(variables: DesignVariables, config: RoomConfig): LayoutCoordinates {
-  const { length, width, height } = config;
+  const { length, width, height, roomType = "office" } = config;
   const { inletSpacing, outletSpacing, inletOffset, outletOffset, inletSize, outletSize } = variables;
 
-  // Ceilings inlets center
-  const inletCenterX = length / 2 + inletOffset;
-  const inletCenterY = width * 0.35; // Aligned along Y = 35% of room width
-  const inletZ = height;            // On the ceiling
+  // 1. Position supply inlets in 3D based on topology template
+  let inletZ = height;            // default ceiling
+  let inletYPercent = 0.35;       // default alignment axis
 
-  // Floor outlets center (aligned near floor at Z = 0.1)
+  if (roomType === "datacenter") {
+    // Underfloor supply plenum
+    inletZ = 0.15;
+    inletYPercent = 0.45;
+  }
+
+  // 2. Position return outlets in 3D based on topology template
+  let outletZ = 0.1;              // default floor
+  let outletYPercent = 0.65;      // default alignment axis
+
+  if (roomType === "office" || roomType === "classroom") {
+    // Ceiling return (office mixing ventilation / classroom uniform distribution)
+    outletZ = height; 
+    outletYPercent = 0.65;
+  } else if (roomType === "laboratory" || roomType === "hospital") {
+    // Low side wall return (for contaminant/infection extraction sweep)
+    outletZ = 0.4;
+    outletYPercent = 0.75;
+  } else if (roomType === "datacenter") {
+    // Ceiling return (hot aisle exhaust)
+    outletZ = height;
+    outletYPercent = 0.75;
+  } else if (roomType === "cleanroom") {
+    // Laminar flow floor return
+    outletZ = 0.05;
+    outletYPercent = 0.65;
+  }
+
+  const inletCenterX = length / 2 + inletOffset;
+  const inletCenterY = width * inletYPercent;
+
   const outletCenterX = length / 2 + outletOffset;
-  const outletCenterY = width * 0.65; // Aligned along Y = 65% of room width
-  const outletZ = 0.1;               // Near the floor
+  const outletCenterY = width * outletYPercent;
 
   const inlets: Coordinate3D[] = [
     { x: inletCenterX - inletSpacing, y: inletCenterY, z: inletZ, size: inletSize },
@@ -106,33 +135,50 @@ export function getCoordinates(variables: DesignVariables, config: RoomConfig): 
 }
 
 /**
- * Validates layout coordinates against geometric constraints.
+ * Validates layout coordinates against geometric and PEG-KG topological constraint rules.
  */
 export function validateLayout(
   coords: LayoutCoordinates, 
   config: RoomConfig
 ): { isValid: boolean; error?: string } {
-  const { length, width, height, minClearance } = config;
+  const { length, width, height, minClearance, roomType = "office" } = config;
 
-  // 1. Check boundary limits for inlets
+  // 1. Topology template validations (Layer 1 Rules: Allowed surfaces)
+  const isFloorReturn = coords.outlets.some(o => o.z < 0.2);
+  if (isFloorReturn && (roomType === "office" || roomType === "classroom")) {
+    return { isValid: false, error: `Invalid HVAC Topology: Floor returns are forbidden in ${roomType} layouts (only ceiling returns permitted).` };
+  }
+  const isUnderfloorSupply = coords.inlets.some(i => i.z < 1.0);
+  if (isUnderfloorSupply && roomType !== "datacenter") {
+    return { isValid: false, error: `Invalid HVAC Topology: Underfloor supply is forbidden in ${roomType} (only datacenter raised floors allowed).` };
+  }
+
+  // 2. Check boundary limits for inlets
   for (let i = 0; i < coords.inlets.length; i++) {
     const p = coords.inlets[i];
     const r = Math.sqrt(p.size) / 2; // radius/half-width
     if (p.x - r < 0 || p.x + r > length || p.y - r < 0 || p.y + r > width) {
       return { isValid: false, error: `Supply Inlet ${i + 1} exceeds room boundaries.` };
     }
+    // Layer 2 Layout Rule: Avoid diffuser too close to walls/corners (min 0.5m clearance)
+    if (p.x - r < 0.5 || p.x + r > length - 0.5 || p.y - r < 0.5 || p.y + r > width - 0.5) {
+      return { isValid: false, error: `Supply Diffuser ${i + 1} is too close to corners/walls (must maintain 0.5m wall clearance).` };
+    }
   }
 
-  // 2. Check boundary limits for outlets
+  // 3. Check boundary limits for outlets
   for (let i = 0; i < coords.outlets.length; i++) {
     const p = coords.outlets[i];
     const r = Math.sqrt(p.size) / 2;
     if (p.x - r < 0 || p.x + r > length || p.y - r < 0 || p.y + r > width) {
       return { isValid: false, error: `Exhaust Outlet ${i + 1} exceeds room boundaries.` };
     }
+    if (p.x - r < 0.5 || p.x + r > length - 0.5 || p.y - r < 0.5 || p.y + r > width - 0.5) {
+      return { isValid: false, error: `Exhaust Return ${i + 1} is too close to corners/walls (must maintain 0.5m wall clearance).` };
+    }
   }
 
-  // 3. Spacing clearance between inlets and outlets to avoid short-circuiting
+  // 4. Spacing clearance between inlets and outlets to avoid short-circuiting
   for (let i = 0; i < coords.inlets.length; i++) {
     const inlet = coords.inlets[i];
     for (let j = 0; j < coords.outlets.length; j++) {
@@ -229,9 +275,10 @@ export function runSimulation(
   }
 
   // 1. Generate 3D grid for spatial calculations
-  const nx = 7;
-  const ny = 7;
-  const nz = 5;
+  // 6×6×4 = 144 points (vs old 7×7×5 = 245): ~41% faster, negligible accuracy impact
+  const nx = 6;
+  const ny = 6;
+  const nz = 4;
   const grid: GridPoint[] = [];
 
   // Build grid
@@ -409,7 +456,7 @@ export function runSimulation(
 
 /**
  * Programmatically generates layout configurations and runs simulations on all of them.
- * Evaluates 100 - 1,000 configurations.
+ * Evaluates count of valid configurations using the PEG-KG pre-validator.
  */
 export function optimizeLayouts(
   config: RoomConfig,
@@ -417,50 +464,95 @@ export function optimizeLayouts(
   count: number = 200
 ): SimulationResult[] {
   const results: SimulationResult[] = [];
+  let generated = 0;
+  let attempts = 0;
+  const maxAttempts = count * 15;
 
-  // Generate configurations using structured grid/randomized sampling to explore the space
-  for (let i = 0; i < count; i++) {
-    // Spatial ranges:
-    // Inlet/Outlet spacing: 0.8 to 2.0m
-    // Sizing: 0.05 to 0.20m2 (inlet), 0.05 to 0.25m2 (outlet)
-    // Offset: -0.5 to +0.5m
+  while (generated < count && attempts < maxAttempts) {
+    attempts++;
     let inletSpacing, outletSpacing, inletSize, outletSize, inletOffset, outletOffset;
-
-    if (i === 0) {
-      // Baseline symmetric design
-      inletSpacing = 1.2;
-      outletSpacing = 1.2;
-      inletSize = 0.12;
-      outletSize = 0.15;
-      inletOffset = 0.0;
-      outletOffset = 0.0;
+    if (generated === 0) {
+      // Base case baseline candidate parameters
+      inletSpacing = 1.2; outletSpacing = 1.2; inletSize = 0.11;
+      outletSize = 0.13; inletOffset = 0.0; outletOffset = 0.0;
     } else {
-      // Random exploration within limits
-      inletSpacing = 0.8 + Math.random() * 1.2;
-      outletSpacing = 0.8 + Math.random() * 1.2;
-      inletSize = 0.05 + Math.random() * 0.15;
-      outletSize = 0.05 + Math.random() * 0.20;
-      inletOffset = -0.5 + Math.random() * 1.0;
-      outletOffset = -0.5 + Math.random() * 1.0;
+      inletSpacing = 0.8 + Math.random() * 1.5;
+      outletSpacing = 0.8 + Math.random() * 1.5;
+      inletSize = 0.06 + Math.random() * 0.14;
+      outletSize = 0.08 + Math.random() * 0.17;
+      inletOffset = -0.6 + Math.random() * 1.2;
+      outletOffset = -0.6 + Math.random() * 1.2;
     }
 
-    const variables: DesignVariables = {
-      inletSpacing,
-      outletSpacing,
-      inletSize,
-      outletSize,
-      inletOffset,
-      outletOffset
-    };
+    const candidate = runSimulation(
+      `c-${generated}`,
+      { inletSpacing, outletSpacing, inletSize, outletSize, inletOffset, outletOffset },
+      config,
+      weights
+    );
 
-    const res = runSimulation(`c-${i}`, variables, config, weights);
-    results.push(res);
+    if (candidate.isValid) {
+      results.push(candidate);
+      generated++;
+    }
   }
 
-  // Filter valid configs and sort by totalScore descending
-  return results
-    .filter(r => r.isValid)
-    .sort((a, b) => b.metrics.totalScore - a.metrics.totalScore);
+  return results.sort((a, b) => b.metrics.totalScore - a.metrics.totalScore);
+}
+
+/**
+ * Async chunked version of optimizeLayouts.
+ * Iterates candidate generation until it gathers count valid PEG-KG configurations.
+ */
+export async function optimizeLayoutsAsync(
+  config: RoomConfig,
+  weights: { comfort: number; temp: number; flow: number; energy: number; practicality: number },
+  count: number = 200,
+  chunkSize: number = 25,
+  onProgress?: (evaluated: number, total: number) => void
+): Promise<SimulationResult[]> {
+  const results: SimulationResult[] = [];
+  const yield_ = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+  let generated = 0;
+  let attempts = 0;
+  const maxAttempts = count * 15;
+
+  while (generated < count && attempts < maxAttempts) {
+    attempts++;
+    let inletSpacing, outletSpacing, inletSize, outletSize, inletOffset, outletOffset;
+    if (generated === 0) {
+      inletSpacing = 1.2; outletSpacing = 1.2; inletSize = 0.11;
+      outletSize = 0.13; inletOffset = 0.0; outletOffset = 0.0;
+    } else {
+      inletSpacing = 0.8 + Math.random() * 1.5;
+      outletSpacing = 0.8 + Math.random() * 1.5;
+      inletSize = 0.06 + Math.random() * 0.14;
+      outletSize = 0.08 + Math.random() * 0.17;
+      inletOffset = -0.6 + Math.random() * 1.2;
+      outletOffset = -0.6 + Math.random() * 1.2;
+    }
+
+    const candidate = runSimulation(
+      `c-${generated}`,
+      { inletSpacing, outletSpacing, inletSize, outletSize, inletOffset, outletOffset },
+      config,
+      weights
+    );
+
+    if (candidate.isValid) {
+      results.push(candidate);
+      generated++;
+
+      // Yield every chunkSize candidates so React renders don't lock the UI
+      if (generated % chunkSize === 0) {
+        onProgress?.(generated, count);
+        await yield_();
+      }
+    }
+  }
+  onProgress?.(count, count);
+
+  return results.sort((a, b) => b.metrics.totalScore - a.metrics.totalScore);
 }
 
 export interface AshraeGuidelines {

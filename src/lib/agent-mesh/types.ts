@@ -4,7 +4,8 @@ export type AgentId =
   | 'candidate_gen' 
   | 'prediction_engine' 
   | 'ranking_agent' 
-  | 'report_agent';
+  | 'report_agent'
+  | 'eox_agent';
 
 export interface MessagePacket {
   id: string;
@@ -12,7 +13,7 @@ export interface MessagePacket {
   sender: AgentId;
   receiver: AgentId;
   type: string;
-  payload: any; // Must be JSON-serializable
+  payload: unknown; // Must be JSON-serializable
 }
 
 export type AgentStatus = 'idle' | 'processing' | 'completed' | 'error';
@@ -32,4 +33,5 @@ export interface MeshState {
   activeMessageId: string | null;
   elapsedTime?: number;
   agentDurations?: Record<string, number>;
+  eoxResult?: unknown; // To store EOXReasoningResult
 }
